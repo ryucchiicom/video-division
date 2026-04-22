@@ -1,0 +1,254 @@
+// 高画質 + faststart 対応（ffmpeg.wasm 試行あり。失敗時は高品質 webm を出力）
+// 必要: HTML に fileInput, cellsInput, sideInput, preferMp4 checkbox, prepareBtn, renderBtn, previewArea, baseVideo, mainCanvas
+// ※ かなり重い処理を行う可能性があります。PC の Chrome を推奨。
+
+// --- 依存: ffmpeg.wasm を使うなら HTML に <script src="https://unpkg.com/@ffmpeg/ffmpeg@0.11.6/dist/ffmpeg.min.js"></script> を入れておく
+const { createFFmpeg, fetchFile } = window.FFmpeg || {};
+
+// UI
+const fileInput = document.getElementById('fileInput');
+const cellsInput = document.getElementById('cellsInput');
+const sideInput = document.getElementById('sideInput');
+const prepareBtn = document.getElementById('prepareBtn');
+const renderBtn = document.getElementById('renderBtn');
+const preferMp4Chk = document.getElementById('preferMp4'); // 先にmp4を試すフラグ（ただしブラウザ依存）
+const msg = document.getElementById('msg');
+const previewArea = document.getElementById('previewArea');
+const progressArea = document.getElementById('progressArea');
+const baseVideo = document.getElementById('baseVideo');
+const canvas = document.getElementById('mainCanvas');
+
+// state
+let videoURL = null;
+let videoMeta = null;
+let videos = [];
+let cellCount = 4;
+let cols = 2, rows = 2;
+let recorderChunks = [];
+
+// 出力品質設定（ここを調整）
+const desiredOutputWidth = 1920;    // 総出力幅（1920 推奨。重いなら 1280）
+const fps = 30;                     // 出力フレームレート
+const defaultVideoBps = 6_000_000;  // 6 Mbps（1080p想定）。小さければ 3_000_000 に
+
+// ffmpeg.wasm state (遅延ロード)
+let ffmpeg = null;
+let ffmpegLoaded = false;
+
+function logMsg(s, isError=false){
+  msg.style.color = isError ? '#c33' : '#333';
+  msg.textContent = s;
+}
+function progressMsg(s){ progressArea.textContent = s; }
+
+function resetAll(){
+  if(videoURL) try{ URL.revokeObjectURL(videoURL); }catch(e){}
+  videoURL = null; videoMeta = null;
+  previewArea.innerHTML = '';
+  msg.textContent = ''; progressArea.textContent = '';
+  videos.forEach(v=>{ v.pause(); v.src = ""; });
+  videos = [];
+  prepareBtn.disabled = true; renderBtn.disabled = true;
+}
+resetAll();
+
+// ファイル選択
+fileInput.addEventListener('change', () => {
+  const f = fileInput.files[0];
+  if(!f){ resetAll(); return; }
+  if(videoURL) try{ URL.revokeObjectURL(videoURL); }catch(e){}
+  videoURL = URL.createObjectURL(f);
+  baseVideo.src = videoURL; baseVideo.preload = 'metadata';
+  logMsg('動画のメタデータを読み込み中...');
+  baseVideo.onloadedmetadata = () => {
+    videoMeta = { duration: baseVideo.duration, width: baseVideo.videoWidth||640, height: baseVideo.videoHeight||360 };
+    logMsg(`読み込みOK — ${videoMeta.duration.toFixed(2)}s, ${videoMeta.width}x${videoMeta.height}`);
+    prepareBtn.disabled = false; renderBtn.disabled = true;
+  };
+  baseVideo.onerror = () => { resetAll(); logMsg('動画読み込み失敗。別ファイルで試して。', true); };
+});
+
+// prepare ボタン（平方数チェック）
+prepareBtn.addEventListener('click', async () => {
+  if(!videoMeta){ logMsg('まず動画を選んでね', true); return; }
+  const side = parseInt(sideInput.value,10);
+  const total = parseInt(cellsInput.value,10);
+  if(!isNaN(side) && side>0){ cols = rows = side; cellCount = side*side; }
+  else {
+    if(isNaN(total) || total<=0){ logMsg('総セル数か1辺のセル数を入力してね', true); return; }
+    const root = Math.sqrt(total);
+    if(Math.floor(root)!==root){ logMsg('平方数にしてください（例: 4,9,16）', true); return; }
+    cols = rows = root; cellCount = total;
+  }
+  await buildPreview();
+  renderBtn.disabled = false;
+  logMsg(`プレビュー作成完了 — ${cols}×${rows}`);
+});
+
+async function buildPreview(){
+  previewArea.innerHTML = ''; videos.forEach(v=>{ v.pause(); v.src=""; }); videos=[];
+  const grid = document.createElement('div'); grid.id='previewGrid';
+  grid.style.gridTemplateColumns = `repeat(${cols},1fr)`; grid.style.width='100%';
+  const segDur = videoMeta.duration / cellCount;
+  for(let i=0;i<cellCount;i++){
+    const cell = document.createElement('div'); cell.className='previewCell';
+    cell.style.aspectRatio = `${videoMeta.width}/${videoMeta.height}`; cell.style.overflow='hidden';
+    const v = document.createElement('video'); v.src = videoURL; v.muted=true; v.playsInline=true; v.preload='auto'; v.controls=false;
+    const start = Math.min(i*segDur+0.001, Math.max(0, videoMeta.duration-0.05));
+    await new Promise(res=>{
+      if(v.readyState>=1){ try{ v.currentTime = start; }catch(e){} }
+      v.onloadedmetadata = ()=> { try{ v.currentTime = start; }catch(e){} };
+      v.onseeked = ()=>{ v.pause(); res(); };
+      setTimeout(()=>res(),1200);
+    });
+    cell.appendChild(v); grid.appendChild(cell); videos.push(v);
+  }
+  previewArea.appendChild(grid);
+}
+
+// レンダリング（高品質 webm をまず作る → optional ffmpeg.wasmで faststart mp4）
+renderBtn.addEventListener('click', async () => {
+  if(!videoMeta || videos.length!==cellCount){ logMsg('プレビューを作ってね', true); return; }
+  renderBtn.disabled=true; prepareBtn.disabled=true;
+  logMsg('合成中... ブラウザを閉じないで。');
+  progressMsg('');
+  // canvas 解像度計算（ソース超えはしない）
+  const baseW = videoMeta.width, baseH = videoMeta.height;
+  const scale = Math.min(1, desiredOutputWidth / (baseW * cols));
+  const cellW = Math.round(baseW * scale), cellH = Math.round(baseH * scale);
+  canvas.width = cellW * cols; canvas.height = cellH * rows;
+  canvas.style.display='block'; canvas.style.maxWidth='100%';
+  const ctx = canvas.getContext('2d');
+
+  // seek each video
+  const segDur = videoMeta.duration / cellCount;
+  await Promise.all(videos.map((v,i)=> new Promise(res=>{
+    const start = Math.min(i*segDur+0.001, Math.max(0, v.duration-0.05));
+    const onseek = ()=>{ v.removeEventListener('seeked', onseek); res(); };
+    v.addEventListener('seeked', onseek);
+    try{ v.currentTime = start; }catch(e){ setTimeout(res,300); }
+  })));
+
+  videos.forEach(v=>{ v.muted=true; v.play().catch(()=>{}); });
+
+  // choose mime: prefer high-quality webm (vp9) because re-encode to mp4 later will be done by ffmpeg if possible
+  const preferMp4 = preferMp4Chk && preferMp4Chk.checked;
+  let mime = '';
+  if(preferMp4){
+    const mp4Candidates=['video/mp4','video/mp4;codecs=avc1.42E01E,mp4a.40.2'];
+    mime = mp4Candidates.find(c=>{ try{ return MediaRecorder.isTypeSupported(c); }catch(e){return false;} }) || '';
+  }
+  if(!mime){
+    const webmCandidates=['video/webm;codecs=vp9','video/webm;codecs=vp8','video/webm'];
+    mime = webmCandidates.find(c=>{ try{ return MediaRecorder.isTypeSupported(c); }catch(e){return false;} }) || '';
+  }
+  progressMsg(`録画フォーマット: ${mime || 'ブラウザデフォルト'} — ビットレート: ${defaultVideoBps}bps, fps: ${fps}`);
+
+  // start recording
+  const stream = canvas.captureStream(fps);
+  let options = mime ? { mimeType: mime, videoBitsPerSecond: defaultVideoBps } : { videoBitsPerSecond: defaultVideoBps };
+  let recorder;
+  try { recorder = new MediaRecorder(stream, options); }
+  catch(e){
+    try { recorder = new MediaRecorder(stream); }
+    catch(err){ console.error(err); logMsg('録画作成に失敗（ブラウザ非対応）', true); renderBtn.disabled=false; prepareBtn.disabled=false; return; }
+  }
+  recorderChunks = [];
+  recorder.ondataavailable = evt => { if(evt.data && evt.data.size) recorderChunks.push(evt.data); };
+  recorder.start(200);
+
+  // draw loop
+  const startTime = performance.now();
+  let rafId = null;
+  function draw(){
+    ctx.fillStyle = '#000'; ctx.fillRect(0,0,canvas.width,canvas.height);
+    for(let i=0;i<cellCount;i++){
+      const col = i%cols, row = Math.floor(i/cols);
+      const x = col*cellW, y = row*cellH, v = videos[i];
+      try{ ctx.drawImage(v, x, y, cellW, cellH); }catch(e){}
+    }
+    const elapsed = (performance.now()-startTime)/1000;
+    progressMsg(`合成中: ${elapsed.toFixed(2)} / ${segDur.toFixed(2)} 秒`);
+    if(elapsed >= segDur){ videos.forEach(v=>v.pause()); recorder.stop(); cancelAnimationFrame(rafId); return; }
+    rafId = requestAnimationFrame(draw);
+  }
+  draw();
+
+  recorder.onstop = async () => {
+    const blob = new Blob(recorderChunks, { type: mime || undefined });
+    // 一旦高品質 webm/mp4 を保存（拡張子判定は簡易）
+    const isMp4 = await guessBlobIsMp4(blob);
+    const ext = isMp4 ? 'mp4' : (mime && mime.includes('webm') ? 'webm' : 'webm');
+    const interimName = `grid_interim.${ext}`;
+    // try ffmpeg.wasm remux+reencode to create mp4 with faststart if possible
+    if(window.FFmpeg && preferMp4){
+      try{
+        progressMsg('ffmpeg.wasm をロード中...（時間かかります）');
+        if(!ffmpeg){ ffmpeg = createFFmpeg({ log:true, corePath:'https://unpkg.com/@ffmpeg/core@0.11.0/dist/ffmpeg-core.js' }); }
+        if(!ffmpegLoaded){ await ffmpeg.load(); ffmpegLoaded = true; }
+        ffmpeg.setProgress(({ratio})=>{ progressMsg(`ffmpeg 変換: ${Math.round(ratio*100)}%`); });
+        // write input
+        ffmpeg.FS('writeFile', 'input.webm', await fetchFile(blob));
+        // try libx264 first (better), then fallback to mpeg4 if libx264 not present
+        let tried = false;
+        try{
+          await ffmpeg.run('-i','input.webm','-c:v','libx264','-b:v',String(defaultVideoBps),' -preset','veryfast','-movflags','+faststart','output.mp4'.split(' '));
+          tried = true;
+        }catch(e){
+          console.warn('libx264 failed, trying mpeg4', e);
+        }
+        if(!tried){
+          // fallback to mpeg4
+          await ffmpeg.run('-i','input.webm','-c:v','mpeg4','-b:v',String(defaultVideoBps),' -qscale:v','5','-movflags','+faststart','output.mp4'.split(' '));
+        }
+        const data = ffmpeg.FS('readFile','output.mp4');
+        const mp4blob = new Blob([data.buffer],{type:'video/mp4'});
+        downloadBlob(mp4blob, `grid_render_${cols}x${rows}.mp4`);
+        progressMsg('');
+        logMsg('合成 & mp4 変換 完了！');
+        // cleanup ffmpeg FS (optional)
+        try{ ffmpeg.FS('unlink','input.webm'); ffmpeg.FS('unlink','output.mp4'); }catch(e){}
+        renderBtn.disabled=false; prepareBtn.disabled=false;
+        return;
+      }catch(err){
+        console.error('ffmpeg.wasm エラー:', err);
+        progressMsg('');
+        logMsg('ffmpeg.wasm による mp4 変換に失敗しました。高品質 webm をダウンロードします（ローカル ffmpeg コマンドで faststart を推奨）。', true);
+      }
+    }
+    // fallback: save interim blob (high quality webm)
+    downloadBlob(blob, `grid_render_${cols}x${rows}.${ext}`);
+    logMsg(`合成完了（${ext}）。ローカルで mp4 に変換するには下のコマンドを使ってね。`);
+    progressMsg('');
+    renderBtn.disabled=false; prepareBtn.disabled=false;
+    // show local ffmpeg command suggestion
+    showLocalFfmpegHint();
+  };
+});
+
+// helper: download blob
+function downloadBlob(blob, filename){
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download = filename; a.click();
+  setTimeout(()=>URL.revokeObjectURL(url), 2000);
+}
+
+// guess mp4 by ftyp
+function guessBlobIsMp4(blob){
+  return new Promise(resolve=>{
+    const r = new FileReader();
+    r.onload = ()=>{ try{ const arr=new Uint8Array(r.result); const s=String.fromCharCode(...arr.slice(4,8)); resolve(s==='ftyp'); }catch(e){ resolve(false); } };
+    r.onerror = ()=>resolve(false);
+    r.readAsArrayBuffer(blob.slice(0,16));
+  });
+}
+
+// hint for local ffmpeg usage
+function showLocalFfmpegHint(){
+  const hint = `ローカル ffmpeg（推奨）:
+ffmpeg -i input.webm -c:v libx264 -b:v 6M -preset fast -movflags +faststart output.mp4
+
+（Windows/Mac で ffmpeg を入れて上記を実行すると、シーク可能な mp4 が得られます）`;
+  progressMsg(hint);
+}
